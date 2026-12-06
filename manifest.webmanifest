@@ -1,0 +1,5 @@
+{
+  "id": "/", "name": "Пара — учебный планер МИРЭА", "short_name": "Пара", "lang": "ru",
+  "start_url": "/", "scope": "/", "display": "standalone", "background_color": "#f4f5f8", "theme_color": "#5659e8",
+  "icons": [{"src":"/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"}]
+}

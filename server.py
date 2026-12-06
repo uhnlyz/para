@@ -3,6 +3,10 @@ import asyncio
 import base64
 import hashlib
 import logging
+import os
+import json
+from urllib.parse import urlsplit
+import planner_store as store
 import secrets
 import time
 from datetime import datetime, timezone
@@ -24,24 +28,35 @@ pending = {}
 lock = asyncio.Lock()
 COOKIE = 'para_local_session'
 ORIGINS = {'http://127.0.0.1:8765', 'http://localhost:8765'}
+remote = os.environ.get('PARA_ORIGIN', '').strip().rstrip('/')
+origin_file = BASE / 'phone-origin.txt'
+if not remote and origin_file.exists():
+    remote = origin_file.read_text(encoding='utf-8-sig').strip().rstrip('/')
+if remote:
+    u = urlsplit(remote)
+    if u.scheme != 'https' or not u.hostname or u.path or u.query or u.fragment or u.username or u.password:
+        raise ValueError('phone-origin.txt must contain an HTTPS origin, without path.')
+    ORIGINS.add(remote)
+HOSTS = {urlsplit(o).netloc for o in ORIGINS}
+TTL = 30 * 86400
 logging.getLogger('pymirea').setLevel(logging.CRITICAL)
 logging.getLogger('httpx').setLevel(logging.CRITICAL)
 
 @app.middleware('http')
 async def local_only(request: Request, call_next):
-    if request.headers.get('host') not in {'127.0.0.1:8765', 'localhost:8765'}:
-        return JSONResponse({'detail': 'Доступ только с локального компьютера.'}, 403)
+    if request.headers.get('host') not in HOSTS:
+        return JSONResponse({'detail': 'Адрес не разрешён. Проверь phone-origin.txt.'}, 403)
     if request.url.path.startswith('/api/'):
         if request.headers.get('x-para-client') != 'local-v1' or request.headers.get('origin') not in (None, *ORIGINS):
             return JSONResponse({'detail': 'Недопустимый источник запроса.'}, 403)
-        if request.method == 'POST' and request.headers.get('origin') not in ORIGINS:
+        if request.method == 'POST' and request.headers.get('origin') not in {o for o in ORIGINS if urlsplit(o).netloc == request.headers.get('host')}:
             return JSONResponse({'detail': 'Недопустимый источник запроса.'}, 403)
     response = await call_next(request)
     response.headers['Cache-Control'] = 'no-store'
     response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
-    response.headers['Content-Security-Policy'] = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    response.headers['Content-Security-Policy'] = "default-src 'none'; script-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     return response
 
 class Login(BaseModel):
@@ -56,6 +71,13 @@ class Otp(BaseModel):
 async def home():
     return FileResponse(BASE / 'index.html')
 
+@app.get('/manifest.webmanifest')
+@app.get('/sw.js')
+@app.get('/icon-192.png')
+@app.get('/icon-512.png')
+async def assets(request: Request):
+    return FileResponse(BASE / request.url.path[1:])
+
 def account_for(login):
     canonical = login.strip().lower()
     if '@' not in canonical:
@@ -65,19 +87,24 @@ def account_for(login):
 def issue(request, response, login, tokens):
     old = request.cookies.get(COOKIE)
     sessions.pop(old, None)
+    store.remove_session(old)
     sid = secrets.token_urlsafe(32)
     account = account_for(login)
     sessions[sid] = {'account': account, 'tokens': crypto.encrypt_session(tokens), 'expires': time.monotonic() + 86400}
-    response.set_cookie(COOKIE, sid, httponly=True, samesite='strict', max_age=86400, path='/')
-    return {'need_otp': False, 'account': account}
+    store.create_session(sid, account, TTL)
+    response.set_cookie(COOKIE, sid, httponly=True, secure=request.headers.get('host') == urlsplit(remote).netloc if remote else False, samesite='strict', max_age=TTL, path='/')
+    return {'need_otp': False, 'account': account, 'pulse_ready': True}
 
 def session(request):
     sid = request.cookies.get(COOKIE)
-    s = sessions.get(sid)
-    if s and s['expires'] <= time.monotonic():
-        sessions.pop(sid, None)
+    account = store.get_session(sid)
+    if not account:
         return None
-    return s
+    s = sessions.get(sid)
+    if s and s['expires'] > time.monotonic():
+        return s
+    sessions.pop(sid, None)
+    return {'account': account, 'tokens': None}
 
 async def prune():
     now = time.monotonic()
@@ -92,7 +119,7 @@ async def prune():
 @app.get('/api/status')
 async def status(request: Request):
     s = session(request)
-    return {'account': s['account'] if s else None}
+    return {'account': s['account'] if s else None, 'pulse_ready': bool(s and s.get('tokens'))}
 
 @app.post('/api/login')
 async def login(body: Login, request: Request, response: Response):
@@ -157,16 +184,18 @@ async def schedule(request: Request):
         s = session(request)
         if not s:
             raise HTTPException(401, 'Войди в аккаунт.')
+        if not s.get('tokens'):
+            raise HTTPException(428, 'Подтверди вход в Пульс для обновления расписания и баллов.')
         cookies = crypto.decrypt_session(s['tokens'])
         if not cookies:
-            raise HTTPException(401, 'Сессия истекла.')
+            raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
         grades = MireaGrades(session_cookies=cookies)
         try:
             result = await grades.get_schedule(days=14)
             s['tokens'] = crypto.encrypt_session(grades.session_cookies)
             if pulse_session_needs_login(grades.session_cookies):
                 sessions.pop(request.cookies.get(COOKIE), None)
-                raise HTTPException(401, 'Сессия МИРЭА истекла. Войди снова.')
+                raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
             if not result.success:
                 raise HTTPException(502, 'Пульс не вернул полное расписание. Попробуй обновить позже.')
             lessons = {}
@@ -194,16 +223,18 @@ async def disciplines(request: Request):
         s = session(request)
         if not s:
             raise HTTPException(401, 'Войди в аккаунт.')
+        if not s.get('tokens'):
+            raise HTTPException(428, 'Подтверди вход в Пульс для обновления расписания и баллов.')
         cookies = crypto.decrypt_session(s['tokens'])
         if not cookies:
-            raise HTTPException(401, 'Сессия истекла.')
+            raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
         grades = MireaGrades(session_cookies=cookies)
         try:
             result = await grades.get_grades()
             s['tokens'] = crypto.encrypt_session(grades.session_cookies)
             if pulse_session_needs_login(grades.session_cookies):
                 sessions.pop(request.cookies.get(COOKIE), None)
-                raise HTTPException(401, 'Сессия МИРЭА истекла. Войди снова.')
+                raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
             if not result.success:
                 raise HTTPException(502, 'Пульс не вернул баллы. Попробуй обновить позже.')
             fields = ('name', 'discipline_id', 'current_control', 'current_control_max',
@@ -223,10 +254,37 @@ async def disciplines(request: Request):
         finally:
             await grades.close()
 
+class PlannerSync(BaseModel):
+    account_id: str = Field(max_length=32)
+    revision: int = Field(ge=-1)
+    state: dict
+
+@app.post('/api/planner')
+async def planner(body: PlannerSync, request: Request):
+    s = session(request)
+    if not s or s['account']['id'] != body.account_id:
+        raise HTTPException(401, 'Войди в тот же аккаунт, чтобы синхронизировать задачи.')
+    state = body.state
+    if set(state) != {'profile','forecast','controls'} or any(not isinstance(v,dict) for v in state.values()):
+        raise HTTPException(422,'Неверный формат данных планера.')
+    if len(json.dumps(state,ensure_ascii=False).encode()) > 2_000_000:
+        raise HTTPException(413,'Слишком большой объём данных планера.')
+    for lid, e in state['profile'].items():
+        if not isinstance(e,dict) or not isinstance(e.get('tasks',{}),dict):
+            raise HTTPException(422,'Неверный формат пары.')
+        for tid,t in e.get('tasks',{}).items():
+            if not isinstance(t,dict) or not isinstance(t.get('text'),str) or not isinstance(t.get('done'),bool):
+                raise HTTPException(422,'Неверный формат задачи.')
+    for key in ('forecast','controls'):
+        if any(not isinstance(v,str) for v in state[key].values()):
+            raise HTTPException(422,'Неверный формат заметки.')
+    return store.exchange(s['account']['id'],body.revision,state)
+
 @app.post('/api/logout')
 async def logout(request: Request, response: Response):
     async with lock:
         sessions.pop(request.cookies.get(COOKIE), None)
+        store.remove_session(request.cookies.get(COOKIE))
         response.delete_cookie(COOKIE, path='/')
     return {'ok': True}
 
