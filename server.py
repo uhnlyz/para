@@ -221,27 +221,44 @@ async def schedule(request: Request, start: date | None = None):
         try:
             first_day = start or datetime.now(ZoneInfo("Europe/Moscow")).date()
             first_day -= timedelta(days=first_day.weekday())
-            result = await grades.get_schedule(days=7, start_date=first_day)
-            s['tokens'] = crypto.encrypt_session(grades.session_cookies)
-            if pulse_session_needs_login(grades.session_cookies):
-                sessions.pop(request.cookies.get(COOKIE), None)
-                raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
-            if not result.success:
-                raise HTTPException(502, 'Пульс не вернул полное расписание. Попробуй обновить позже.')
+            # Track each day separately: a failed day must not discard the week.
             lessons = {}
-            for l in result.lessons or []:
-                if not l.start_epoch:
+            covered = []
+            errors = {}
+            for offset in range(7):
+                day = first_day + timedelta(days=offset)
+                key_day = day.isoformat()
+                try:
+                    result = await grades.get_schedule(days=1, start_date=day)
+                except Exception:
+                    errors[key_day] = 'Ошибка запроса к Пульсу'
                     continue
-                lesson_date = datetime.fromtimestamp(l.start_epoch, ZoneInfo('Europe/Moscow')).date()
-                if not first_day <= lesson_date <= first_day + timedelta(days=6):
+                s['tokens'] = crypto.encrypt_session(grades.session_cookies)
+                if pulse_session_needs_login(grades.session_cookies):
+                    sessions.pop(request.cookies.get(COOKIE), None)
+                    raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
+                if not result.success:
+                    errors[key_day] = 'Пульс не вернул расписание'
                     continue
-                # No upstream lesson ID is exposed by this library. Use a deterministic key.
-                key = '|'.join(map(str, (int(l.start_epoch), l.name, l.lesson_type, l.subgroup)))
-                ident = hashlib.sha256(key.encode()).hexdigest()[:32]
-                lessons[ident] = {'id': ident, 'name': l.name, 'type': l.lesson_type,
-                                  'teacher': l.teacher, 'room': l.room, 'subgroup': l.subgroup,
-                                  'start': l.start_epoch, 'end': l.end_epoch}
-            return {'lessons': sorted(lessons.values(), key=lambda l: l['start']), 'updated': datetime.now(timezone.utc).isoformat(), 'from': first_day.isoformat(), 'through': (first_day + timedelta(days=6)).isoformat()}
+                covered.append(key_day)
+                for l in result.lessons or []:
+                    if not l.start_epoch:
+                        continue
+                    lesson_date = datetime.fromtimestamp(l.start_epoch, ZoneInfo('Europe/Moscow')).date()
+                    if lesson_date != day:
+                        continue
+                    # Preserve the previous lesson ID format and existing task links.
+                    key = '|'.join(map(str, (int(l.start_epoch), l.name, l.lesson_type, l.subgroup)))
+                    ident = hashlib.sha256(key.encode()).hexdigest()[:32]
+                    lessons[ident] = {'id': ident, 'name': l.name, 'type': l.lesson_type,
+                                      'teacher': l.teacher, 'room': l.room, 'subgroup': l.subgroup,
+                                      'start': l.start_epoch, 'end': l.end_epoch}
+            if not covered:
+                raise HTTPException(502, 'Пульс не вернул ни одного дня этой недели. Повтори загрузку позже.')
+            return {'lessons': sorted(lessons.values(), key=lambda l: l['start']),
+                    'updated': datetime.now(timezone.utc).isoformat(), 'from': first_day.isoformat(),
+                    'through': (first_day + timedelta(days=6)).isoformat(),
+                    'covered_days': covered, 'errors': errors}
         except HTTPException:
             raise
         except Exception:
