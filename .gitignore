@@ -1,0 +1,17 @@
+# Local account data and secrets
+data/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+.env
+.env.*
+phone-origin.txt
+*.session
+*.session.json
