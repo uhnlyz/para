@@ -1,6 +1,5 @@
 """Local-only companion server for Пара. No credentials persisted to disk."""
 import asyncio
-import base64
 import hashlib
 import logging
 import os
@@ -18,10 +17,32 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from pymirea import Config, MireaAuth, configure, pulse_session_needs_login
 from pymirea.grades import MireaGrades
-from pymirea.crypto import get_crypto
+from cryptography.fernet import Fernet, InvalidToken
 
-configure(Config(session_keys=base64.b64encode(secrets.token_bytes(32)).decode()))
-crypto = get_crypto()
+# Pulse cookies are kept in process memory only. Use a valid Fernet key
+# directly, rather than relying on pymirea's key parsing for this cache.
+_session_key = Fernet.generate_key()
+configure(Config(session_keys=_session_key.decode('ascii')))
+
+class MemorySessionCrypto:
+    def __init__(self, key):
+        self._fernet = Fernet(key)
+
+    def encrypt_session(self, cookies):
+        payload = json.dumps(cookies, ensure_ascii=False, separators=(',', ':'))
+        return self._fernet.encrypt(payload.encode('utf-8')).decode('ascii')
+
+    def decrypt_session(self, token):
+        if not token:
+            return None
+        try:
+            payload = self._fernet.decrypt(token.encode('ascii'))
+            value = json.loads(payload.decode('utf-8'))
+        except (InvalidToken, ValueError, TypeError, AttributeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+crypto = MemorySessionCrypto(_session_key)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 BASE = Path(__file__).resolve().parent
 sessions = {}
