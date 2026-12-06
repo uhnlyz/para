@@ -187,6 +187,42 @@ async def schedule(request: Request):
         finally:
             await grades.close()
 
+@app.get('/api/disciplines')
+async def disciplines(request: Request):
+    """Read-only current-semester BRS data, using the existing Pulse session."""
+    async with lock:
+        s = session(request)
+        if not s:
+            raise HTTPException(401, 'Войди в аккаунт.')
+        cookies = crypto.decrypt_session(s['tokens'])
+        if not cookies:
+            raise HTTPException(401, 'Сессия истекла.')
+        grades = MireaGrades(session_cookies=cookies)
+        try:
+            result = await grades.get_grades()
+            s['tokens'] = crypto.encrypt_session(grades.session_cookies)
+            if pulse_session_needs_login(grades.session_cookies):
+                sessions.pop(request.cookies.get(COOKIE), None)
+                raise HTTPException(401, 'Сессия МИРЭА истекла. Войди снова.')
+            if not result.success:
+                raise HTTPException(502, 'Пульс не вернул баллы. Попробуй обновить позже.')
+            fields = ('name', 'discipline_id', 'current_control', 'current_control_max',
+                      'semester_control', 'semester_control_max', 'attendance', 'attendance_max',
+                      'attendance_max_possible', 'achievements', 'achievements_max',
+                      'additional', 'additional_max', 'total', 'total_max')
+            subjects = [{field: getattr(subject, field, None) for field in fields}
+                        for subject in (result.subjects or [])]
+            # pymirea 0.5.1 does not expose a forecast or individual control works.
+            # Do not infer either from aggregate BRS scores.
+            return {'subjects': subjects, 'semester': result.semester,
+                    'updated': datetime.now(timezone.utc).isoformat()}
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(502, 'Не удалось получить дисциплины из МИРЭА.') from None
+        finally:
+            await grades.close()
+
 @app.post('/api/logout')
 async def logout(request: Request, response: Response):
     async with lock:
