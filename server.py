@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 import planner_store as store
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response, HTTPException
@@ -191,7 +192,8 @@ async def schedule(request: Request):
             raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
         grades = MireaGrades(session_cookies=cookies)
         try:
-            result = await grades.get_schedule(days=14)
+            first_day = datetime.now(ZoneInfo("Europe/Moscow")).date()
+            result = await grades.get_schedule(days=31, start_date=first_day)
             s['tokens'] = crypto.encrypt_session(grades.session_cookies)
             if pulse_session_needs_login(grades.session_cookies):
                 sessions.pop(request.cookies.get(COOKIE), None)
@@ -208,7 +210,7 @@ async def schedule(request: Request):
                 lessons[ident] = {'id': ident, 'name': l.name, 'type': l.lesson_type,
                                   'teacher': l.teacher, 'room': l.room, 'subgroup': l.subgroup,
                                   'start': l.start_epoch, 'end': l.end_epoch}
-            return {'lessons': sorted(lessons.values(), key=lambda l: l['start']), 'updated': datetime.now(timezone.utc).isoformat()}
+            return {'lessons': sorted(lessons.values(), key=lambda l: l['start']), 'updated': datetime.now(timezone.utc).isoformat(), 'through': (first_day + timedelta(days=30)).isoformat()}
         except HTTPException:
             raise
         except Exception:
@@ -243,8 +245,21 @@ async def disciplines(request: Request):
                       'additional', 'additional_max', 'total', 'total_max')
             subjects = [{field: getattr(subject, field, None) for field in fields}
                         for subject in (result.subjects or [])]
-            # pymirea 0.5.1 does not expose a forecast or individual control works.
-            # Do not infer either from aggregate BRS scores.
+            # The pinned library only exposes aggregate scores. Do not invent works.
+            # A future compatible client can supply explicit named control items.
+            for source, target in zip(result.subjects or [], subjects):
+                raw_items = getattr(source, 'control_items', None)
+                if isinstance(raw_items, (list, tuple)):
+                    items = []
+                    for item in raw_items:
+                        read = item.get if isinstance(item, dict) else lambda k: getattr(item, k, None)
+                        name = read('name')
+                        if isinstance(name, str) and name.strip():
+                            items.append({'name': name, 'score': read('score'), 'max': read('max')})
+                    target['control_items'] = items
+                forecast = getattr(source, 'forecast', None)
+                if isinstance(forecast, str):
+                    target['forecast'] = forecast
             return {'subjects': subjects, 'semester': result.semester,
                     'updated': datetime.now(timezone.utc).isoformat()}
         except HTTPException:
