@@ -133,6 +133,26 @@ def identity(ctx, userid, email):
         if email.lower() in found: return True
     return False
 
+# Detect login in any tab of our own isolated browser, including an SSO popup.
+# Only inspect the official Moodle origin; never read passwords or OTPs.
+AUTH_CONFIG_JS = r"""() => {
+    const cfg = window.M?.cfg || {};
+    const menus = '.usermenu, #user-menu, #usermenu, [data-region="usermenu"], .user-menu, .usernavigation';
+    const roots = [...document.querySelectorAll(menus)];
+    const ownLinks = roots.flatMap(el => [...el.querySelectorAll('a[href]')]);
+    const url = a => { try { return new URL(a.href, location.origin); } catch { return null; } };
+    const logout = [...document.querySelectorAll('a[href]')].map(url).find(u => u && u.origin === location.origin && u.pathname === '/login/logout.php');
+    const profiles = ownLinks.map(url).filter(u => u && u.origin === location.origin && ['/user/profile.php','/user/view.php','/user/edit.php'].includes(u.pathname));
+    const valid = value => Number.isSafeInteger(Number(value)) && Number(value) > 1;
+    const ids = [cfg.userid, ...profiles.map(u => u.searchParams.get('id')),
+        ...roots.map(el => el.getAttribute('data-userid'))];
+    const uid = ids.find(valid);
+    const key = cfg.sesskey || logout?.searchParams.get('sesskey') || '';
+    const login = !!document.querySelector('body#page-login-index, body.notloggedin') ||
+        (/^\/login(?:\/|$)/.test(location.pathname) && !logout);
+    return {uid: Number(uid || 0), key: String(key), login, logout: !!logout};
+}"""
+
 def read_session(email, state=None, progress=lambda x: None):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
@@ -143,16 +163,34 @@ def read_session(email, state=None, progress=lambda x: None):
             page=ctx.new_page(); page.goto(BASE+'/my/',wait_until='domcontentloaded',timeout=45000)
             progress('Ожидаю завершения входа в официальном окне СДО…')
             deadline=time.monotonic()+(15 if state else 300)
-            config=None
+            config=None; last_status='СДО: ожидание возврата с сайта входа.'
+            last_report=0
             while time.monotonic()<deadline:
-                if page.is_closed(): raise SdoError('Окно входа было закрыто.')
-                if safe_url(page.url):
-                    try: config=page.evaluate('''() => ({uid:Number(window.M?.cfg?.userid||new URL(document.querySelector('.usermenu a[href*="/user/profile.php?id="]')?.href||location.origin).searchParams.get('id')||0),key:window.M?.cfg?.sesskey||'',login:!!document.querySelector('body#page-login-index, body.notloggedin')})''')
-                    except Exception: config=None
-                    if config and config['uid']>1 and config['key'] and not config['login']: break
-                try: page.wait_for_timeout(800)
-                except Exception: pass
-            else: raise SdoError('Сессия СДО истекла. Подключи СДО заново.' if state else 'Вход не завершён за 5 минут. Попробуй снова.')
+                pages=[tab for tab in ctx.pages if not tab.is_closed()]
+                if not pages: raise SdoError('Окно входа было закрыто.')
+                found=False
+                for tab in reversed(pages):
+                    if not safe_url(tab.url): continue
+                    try: candidate=tab.evaluate(AUTH_CONFIG_JS)
+                    except Exception: continue
+                    if not safe_url(tab.url): continue
+                    if candidate['uid']>1 and candidate['key'] and not candidate['login']:
+                        # Keep original strict account verification below.
+                        config=candidate; page=tab; found=True; break
+                    if candidate['login']:
+                        last_status='СДО: ещё открыта страница входа. Заверши вход в этом окне.'
+                    else:
+                        last_status=('СДО: страница открыта. ID аккаунта: '+('найден' if candidate['uid']>1 else 'не найден')+
+                            '; ключ сессии: '+('найден' if candidate['key'] else 'не найден')+
+                            '; ссылка выхода: '+('найдена' if candidate['logout'] else 'не найдена')+'. Открой «Личный кабинет» или «Мои курсы» в этом окне.')
+                if found: break
+                if time.monotonic()-last_report>=2:
+                    progress(last_status); last_report=time.monotonic()
+                try: pages[-1].wait_for_timeout(800)
+                except Exception: time.sleep(.2)
+            else:
+                prefix='Сессия СДО истекла или не распознана. ' if state else 'Не удалось распознать вход за 5 минут. '
+                raise SdoError(prefix+last_status)
             progress('Вход выполнен. Проверяю принадлежность аккаунта…')
             if not identity(ctx,config['uid'],email): raise SdoError('Вход выполнен, но СДО не позволила подтвердить совпадение почты в профиле. Открой профиль СДО и проверь университетский адрес. Данные не импортированы.')
             progress('Аккаунт подтверждён. Получаю список курсов…')
