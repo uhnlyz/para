@@ -53,25 +53,25 @@ grouplang:
 .long 1033, groupentry-base
 iconentry0:
 .rva icondata0
-.long 462,0,0
+.long 618,0,0
 iconentry1:
 .rva icondata1
-.long 643,0,0
+.long 931,0,0
 iconentry2:
 .rva icondata2
-.long 792,0,0
+.long 1187,0,0
 iconentry3:
 .rva icondata3
-.long 1019,0,0
+.long 1578,0,0
 iconentry4:
 .rva icondata4
-.long 1262,0,0
+.long 2075,0,0
 iconentry5:
 .rva icondata5
-.long 2031,0,0
+.long 4131,0,0
 iconentry6:
 .rva icondata6
-.long 3640,0,0
+.long 8152,0,0
 groupentry:
 .rva groupdata
 .long 104,0,0

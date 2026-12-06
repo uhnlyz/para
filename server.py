@@ -354,12 +354,14 @@ def sdo_account(request):
 @app.get('/api/sdo')
 async def sdo_status(request: Request):
     a=sdo_account(request); aid=a['id']; job=sdo_jobs.get(aid,{})
-    return {'ready':aid in sdo_sessions,'busy':job.get('busy',False),'error':job.get('error',''), 'data':store.read_sdo(aid)}
+    return {'ready':aid in sdo_sessions,'busy':job.get('busy',False),'error':job.get('error',''), 'progress':job.get('progress',''), 'data':store.read_sdo(aid)}
 
 async def sdo_worker(a, interactive):
     aid=a['id']; job=sdo_jobs[aid]
     try:
-        result, state=await asyncio.to_thread(sdo.read_session,a['label'],None if interactive else sdo_sessions[aid])
+        def report(message):
+            job['progress']=message
+        result, state=await asyncio.to_thread(sdo.read_session,a['label'],None if interactive else sdo_sessions[aid],report)
         # Do not publish a result if the account disconnected in the meantime.
         if sdo_jobs.get(aid) is not job: return
         previous=store.read_sdo(aid)
@@ -380,8 +382,8 @@ async def sdo_worker(a, interactive):
         if sdo_jobs.get(aid) is job:
             job['error']=str(e)
             if 'истекла' in str(e) or interactive: sdo_sessions.pop(aid,None)
-    except Exception:
-        if sdo_jobs.get(aid) is job: job['error']='Не удалось прочитать СДО. Проверь доступность портала и попробуй снова.'
+    except Exception as exc:
+        if sdo_jobs.get(aid) is job: job['error']='Не удалось прочитать СДО на этапе: '+job.get('progress','запуск')+' ('+type(exc).__name__+'). Проверь доступность портала и попробуй снова.'
     finally:
         job['busy']=False
         job['finished']=time.monotonic()

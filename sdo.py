@@ -27,7 +27,7 @@ def tk_name(name):
 def grade_rows(html):
     """Use actual Moodle user-report column headings, never infer TK from course progress."""
     doc = soup(html); rows=[]; tk=None; label=None
-    for table in doc.select('table.user-grade, table.generaltable, table#user-grade'):
+    for table in doc.select('table.user-grade, table.generaltable, table#user-grade, table.gradereport-user, table#user-grades'):
         heads = [clean(x.get_text(' ',strip=True)).lower() for x in table.select('thead tr:last-child th')]
         for tr in table.select('tbody tr'):
             cells=tr.find_all(['td','th'],recursive=False)
@@ -43,7 +43,7 @@ def grade_rows(html):
                 return ''
             grade=col('.column-grade, .grade', {'оценка','балл','grade'})
             rng=col('.column-range, .range', {'диапазон','range'})
-            pct=col('.column-percentage, .percentage', {'процент','проценты','percentage','%'} )
+            pct=col('.column-percentage, .percentage', {'процент','проценты','percentage','%','процент выполнения'} )
             feedback=col('.column-feedback, .feedback', {'отзыв','комментарий','feedback'})
             if not (grade or rng or pct or feedback): continue
             rows.append({'name':name,'grade':grade,'range':rng,'percentage':pct,'feedback':feedback})
@@ -59,6 +59,9 @@ def grade_rows(html):
             text=clean(el.get_text(' ',strip=True))
             if len(text)<150 and re.search(r'(?:%|процент)\s*выполнения\s*(?:тк|текущего контроля)|выполнени[ея]\s*(?:тк|текущего контроля)',text,re.I):
                 val=percent(text)
+                if val is None and len(text)<65:
+                    nxt=el.find_next_sibling()
+                    if nxt: val=percent(clean(nxt.get_text(' ',strip=True)))
                 if val is not None: tk,label=val,text; break
     return rows,tk,label
 
@@ -114,41 +117,56 @@ def launch(p, headless):
 def identity(ctx, userid, email):
     # Check own profile, then own editable profile form (GET only).
     for path in (f'/user/profile.php?id={userid}',f'/user/edit.php?id={userid}'):
-        r=ctx.request.get(BASE+path,timeout=20000)
+        try: r=ctx.request.get(BASE+path,timeout=12000)
+        except Exception: continue
         if not r.ok or not safe_url(r.url): continue
         doc=soup(r.text()); found=set()
-        for a in doc.select('a[href^="mailto:"]'): found.add(a['href'][7:].split('?')[0].lower())
-        for inp in doc.select('input[name=email], #id_email'): found.add(str(inp.get('value','')).lower())
+        for a in doc.select('#region-main a[href^="mailto:"], .profile_tree a[href^="mailto:"]'): found.add(a['href'][7:].split('?')[0].lower())
+        for inp in doc.select('input[name=email], #id_email, input[name=username][readonly], input[name=username][disabled]'): found.add(str(inp.get('value','')).lower())
+        # Own profile may render the email as plain text, not a mailto link.
+        for el in doc.select('.email, .emailaddress, [data-field=email]'):
+            found.update(x.lower() for x in re.findall(r'[A-Za-z0-9._+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', el.get_text(' ',strip=True)))
+        for dt in doc.select('#region-main dt, .profile_tree dt'):
+            if re.fullmatch(r'адрес электронной почты|электронная почта|email address|email|e-mail',clean(dt.get_text(' ',strip=True)),re.I):
+                dd=dt.find_next_sibling('dd')
+                if dd: found.add(clean(dd.get_text(' ',strip=True)).lower())
         if email.lower() in found: return True
     return False
 
-def read_session(email, state=None):
+def read_session(email, state=None, progress=lambda x: None):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
+        progress('Открываю браузер СДО…')
         browser=launch(p, state is not None)
         try:
             ctx=browser.new_context(storage_state=state, locale='ru-RU', timezone_id='Europe/Moscow') if state else browser.new_context(locale='ru-RU',timezone_id='Europe/Moscow')
             page=ctx.new_page(); page.goto(BASE+'/my/',wait_until='domcontentloaded',timeout=45000)
+            progress('Ожидаю завершения входа в официальном окне СДО…')
             deadline=time.monotonic()+(15 if state else 300)
             config=None
             while time.monotonic()<deadline:
                 if page.is_closed(): raise SdoError('Окно входа было закрыто.')
                 if safe_url(page.url):
-                    try: config=page.evaluate('''() => ({uid:Number(window.M?.cfg?.userid||0),key:window.M?.cfg?.sesskey||'',login:!!document.querySelector('body#page-login-index, body.notloggedin')})''')
+                    try: config=page.evaluate('''() => ({uid:Number(window.M?.cfg?.userid||new URL(document.querySelector('.usermenu a[href*="/user/profile.php?id="]')?.href||location.origin).searchParams.get('id')||0),key:window.M?.cfg?.sesskey||'',login:!!document.querySelector('body#page-login-index, body.notloggedin')})''')
                     except Exception: config=None
                     if config and config['uid']>1 and config['key'] and not config['login']: break
-                page.wait_for_timeout(800)
+                try: page.wait_for_timeout(800)
+                except Exception: pass
             else: raise SdoError('Сессия СДО истекла. Подключи СДО заново.' if state else 'Вход не завершён за 5 минут. Попробуй снова.')
-            if not identity(ctx,config['uid'],email): raise SdoError('Не удалось подтвердить, что почта в профиле СДО совпадает с аккаунтом Пары. Проверь аккаунт в СДО.')
-            return collect(ctx,config),ctx.storage_state()
+            progress('Вход выполнен. Проверяю принадлежность аккаунта…')
+            if not identity(ctx,config['uid'],email): raise SdoError('Вход выполнен, но СДО не позволила подтвердить совпадение почты в профиле. Открой профиль СДО и проверь университетский адрес. Данные не импортированы.')
+            progress('Аккаунт подтверждён. Получаю список курсов…')
+            return collect(ctx,config,page,progress),ctx.storage_state()
         finally: browser.close()
 
-def collect(ctx,cfg):
+def collect(ctx,cfg,page=None,progress=lambda x: None):
     errors=[]
     def get(path):
         r=ctx.request.get(safe_url(path),timeout=20000)
         if not r.ok or not safe_url(r.url) or '/login/' in urlsplit(r.url).path: raise SdoError('Страница СДО недоступна или требует повторного входа.')
-        return r.text()
+        html=r.text()
+        if soup(html).select_one('body#page-login-index, body.notloggedin'): raise SdoError('СДО требует повторного входа.')
+        return html
     def ajax(method,args):
         r=ctx.request.post(BASE+'/lib/ajax/service.php',params={'sesskey':cfg['key'],'info':method},data=[{'index':0,'methodname':method,'args':args}],timeout=20000)
         if not r.ok: raise SdoError('Moodle AJAX недоступен.')
@@ -156,21 +174,47 @@ def collect(ctx,cfg):
         if result.get('error'): raise SdoError('Moodle не предоставил данные.')
         return result['data']
     courses={}
-    try:
-        for offset in range(0,200,50):
-            data=ajax('core_course_get_enrolled_courses_by_timeline_classification',{'classification':'inprogress','limit':50,'offset':offset,'sort':'fullname asc'})
-            rows=data.get('courses',[])
-            for c in rows:
-                cid=str(c['id']); courses[cid]={'id':cid,'name':clean(soup(c.get('fullname') or c.get('shortname') or cid).get_text(' ',strip=True)),'url':BASE+'/course/view.php?id='+cid}
-            if len(rows)<50: break
-    except Exception:
-        errors.append('Список текущих курсов через AJAX недоступен; использован список ссылок.')
-        try: fallback=get('/my/courses.php')
-        except Exception: fallback=get('/my/')
-        for a in soup(fallback).select('a[href*="/course/view.php?id="]'):
-            url=safe_url(a['href']); cid=parse_qs(urlsplit(url).query).get('id',[''])[0]
-            if cid.isdigit(): courses[cid]={'id':cid,'name':clean(a.get_text(' ',strip=True)),'url':url}
-    if not courses: errors.append('СДО не вернула ни одного курса. Проверь список курсов на портале.')
+    def add_course(cid,name):
+        cid=str(cid); name=clean(soup(str(name or '')).get_text(' ',strip=True))
+        if cid.isdigit() and int(cid)>1 and name:
+            courses.setdefault(cid,{'id':cid,'name':name,'url':BASE+'/course/view.php?id='+cid})
+    def links(html,overview=False):
+        for a in soup(html).select('a[href]'):
+            u=urlsplit(safe_url(a['href'])); q=parse_qs(u.query)
+            if u.path=='/course/view.php': cid=q.get('id',[''])[0]
+            elif overview and u.path=='/grade/report/user/index.php': cid=q.get('id',[''])[0]
+            else: continue
+            name=clean(a.get_text(' ',strip=True))
+            if name: add_course(cid,name)
+    # Prioritize current courses; 'all' also finds courses Moodle labels past/future.
+    ajax_ok=False
+    for classification in ('inprogress','all','future','past'):
+        try:
+            for offset in range(0,200,50):
+                data=ajax('core_course_get_enrolled_courses_by_timeline_classification',{'classification':classification,'limit':50,'offset':offset,'sort':'fullname asc'})
+                rows=data.get('courses',[]) if isinstance(data,dict) else data
+                for c in rows: add_course(c['id'],c.get('fullname') or c.get('shortname'))
+                if len(rows)<50: break
+            ajax_ok=True
+            if classification=='all' and courses: break
+        except Exception: continue
+    if not courses:
+        # Moodle's overview report is server-rendered, unlike the JS dashboard.
+        for path in ('/grade/report/overview/index.php','/my/courses.php','/my/'):
+            try: links(get(path),overview=path.startswith('/grade/'))
+            except Exception: continue
+            if courses: break
+    if not courses and page is not None:
+        for path in ('/my/courses.php','/my/'):
+            try:
+                page.goto(BASE+path,wait_until='domcontentloaded',timeout=20000)
+                page.wait_for_selector('#region-main a[href*="/course/view.php?id="]',timeout=10000)
+                links(page.content())
+                if courses: break
+            except Exception: continue
+    if not courses: raise SdoError('Вход подтверждён, но список курсов пуст. Проверены AJAX, журнал оценок и личный кабинет. Проверь, видны ли курсы в самом СДО.')
+    if not ajax_ok: errors.append('Список курсов загружен из HTML, AJAX недоступен.')
+    progress(f'Найдено курсов: {len(courses)}. Загружаю журналы оценок…')
     events={}
     try:
         data=ajax('core_calendar_get_action_events_by_timesort',{'timesortfrom':int(time.time())-86400*90,'limitnum':100})
@@ -180,21 +224,27 @@ def collect(ctx,cfg):
             if mid and e.get('timesort') and re.fullmatch(r'/mod/(assign|quiz)/view\.php',urlsplit(u).path): events[mid]=int(e['timesort'])
     except Exception: errors.append('Календарь дедлайнов недоступен; часть сроков может отсутствовать.')
     budget=100
-    for c in list(courses.values())[:60]:
+    selected=list(courses.values())[:60]
+    if len(courses)>60: errors.append('Показаны первые 60 курсов.')
+    for i,c in enumerate(selected,1):
+        progress(f'Журнал и материалы: {i} из {len(selected)} курсов…')
         c.update(items=[],grades=[],tk=None,tk_label=None)
         try:
             html=get(c['url']); c['items']=course_modules(html)
             _,tk,label=grade_rows(html); c['tk'],c['tk_label']=tk,label
-        except Exception: errors.append('Не удалось прочитать курс: '+c['name']); continue
+        except Exception: errors.append('Не удалось прочитать курс: '+c['name'])
         try:
             rows,tk,label=grade_rows(get('/grade/report/user/index.php?id='+c['id']))
             c['grades']=rows
             if tk is not None: c['tk'],c['tk_label']=tk,label
         except Exception: errors.append('Не удалось прочитать журнал: '+c['name'])
+    detail_deadline=time.monotonic()+60
+    for i,c in enumerate(selected,1):
+        progress(f'Проверяю статусы заданий: {i} из {len(selected)} курсов…')
         for item in c['items']:
             if item['kind'] not in ('assign','quiz'): continue
             item['due']=events.get(item['id'])
-            if budget<=0: continue
+            if budget<=0 or time.monotonic()>detail_deadline: continue
             budget-=1
             try: detail(get(item['url']),item)
             except Exception: item['status_label']='Не удалось прочитать статус'
@@ -204,5 +254,5 @@ def collect(ctx,cfg):
             if len(matches)==1:
                 r=matches[0]; item['grade']=item['grade'] or r['grade']; item['feedback']=item['feedback'] or r['feedback']
                 if re.fullmatch(r'\d+(?:[.,]\d+)?(?:\s*%)?',item['grade']): item['status']='graded'
-    if budget<=0: errors.append('За один цикл проверено до 100 заданий; остальные показаны без подтверждённого статуса.')
+    if budget<=0 or time.monotonic()>detail_deadline: errors.append('Часть статусов заданий не проверена за этот цикл; журнал оценок загружается отдельно.')
     return {'courses':list(courses.values())[:60],'updated':datetime.now(timezone.utc).isoformat(),'warnings':errors}
