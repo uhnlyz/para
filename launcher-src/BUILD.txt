@@ -1,0 +1,2 @@
+Build on Linux with Go, clang, objdump, Python 3. Unpack launcher sources into launcher-src/ next to mirea-planner/. Copy Para.ico to ../mirea-planner/Para.ico. Existing icon_windows_amd64.syso can be reused or regenerated with clang -target x86_64-pc-windows-msvc -x assembler -c resources.asm -o icon_windows_amd64.syso. Then: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=off go build -trimpath -ldflags="-s -w -H windowsgui" -o ../mirea-planner/Para.exe .
+Run python patch_resources.py from launcher-src/ to correct and verify PE icon resource offsets.
