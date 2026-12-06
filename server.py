@@ -6,9 +6,15 @@ import os
 import json
 from urllib.parse import urlsplit
 import planner_store as store
+import sdo
+
+try:
+    store.backup_database()
+except Exception:
+    logging.getLogger(__name__).warning("Could not create database backup")
 import secrets
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
@@ -201,7 +207,7 @@ async def otp(body: Otp, request: Request, response: Response):
                 await auth.close()
 
 @app.get('/api/schedule')
-async def schedule(request: Request):
+async def schedule(request: Request, start: date | None = None):
     async with lock:
         s = session(request)
         if not s:
@@ -213,8 +219,9 @@ async def schedule(request: Request):
             raise HTTPException(428, 'Сессия Пульса истекла. Подключи Пульс снова.')
         grades = MireaGrades(session_cookies=cookies)
         try:
-            first_day = datetime.now(ZoneInfo("Europe/Moscow")).date()
-            result = await grades.get_schedule(days=31, start_date=first_day)
+            first_day = start or datetime.now(ZoneInfo("Europe/Moscow")).date()
+            first_day -= timedelta(days=first_day.weekday())
+            result = await grades.get_schedule(days=7, start_date=first_day)
             s['tokens'] = crypto.encrypt_session(grades.session_cookies)
             if pulse_session_needs_login(grades.session_cookies):
                 sessions.pop(request.cookies.get(COOKIE), None)
@@ -225,13 +232,16 @@ async def schedule(request: Request):
             for l in result.lessons or []:
                 if not l.start_epoch:
                     continue
+                lesson_date = datetime.fromtimestamp(l.start_epoch, ZoneInfo('Europe/Moscow')).date()
+                if not first_day <= lesson_date <= first_day + timedelta(days=6):
+                    continue
                 # No upstream lesson ID is exposed by this library. Use a deterministic key.
                 key = '|'.join(map(str, (int(l.start_epoch), l.name, l.lesson_type, l.subgroup)))
                 ident = hashlib.sha256(key.encode()).hexdigest()[:32]
                 lessons[ident] = {'id': ident, 'name': l.name, 'type': l.lesson_type,
                                   'teacher': l.teacher, 'room': l.room, 'subgroup': l.subgroup,
                                   'start': l.start_epoch, 'end': l.end_epoch}
-            return {'lessons': sorted(lessons.values(), key=lambda l: l['start']), 'updated': datetime.now(timezone.utc).isoformat(), 'through': (first_day + timedelta(days=30)).isoformat()}
+            return {'lessons': sorted(lessons.values(), key=lambda l: l['start']), 'updated': datetime.now(timezone.utc).isoformat(), 'from': first_day.isoformat(), 'through': (first_day + timedelta(days=6)).isoformat()}
         except HTTPException:
             raise
         except Exception:
@@ -319,10 +329,111 @@ async def planner(body: PlannerSync, request: Request):
 @app.post('/api/logout')
 async def logout(request: Request, response: Response):
     async with lock:
+        active = session(request)
+        if active:
+            aid = active['account']['id']
+            sdo_jobs.pop(aid, None)
+            sdo_sessions.pop(aid, None)
+            sdo_accounts.pop(aid, None)
         sessions.pop(request.cookies.get(COOKIE), None)
         store.remove_session(request.cookies.get(COOKIE))
         response.delete_cookie(COOKIE, path='/')
     return {'ok': True}
+
+# SDO browser sessions are bound to a verified account, kept only in memory.
+sdo_sessions = {}
+sdo_jobs = {}
+sdo_accounts = {}
+sdo_loop = None
+
+def sdo_account(request):
+    s=session(request)
+    if not s: raise HTTPException(401,'Сначала войди в аккаунт Пульса.')
+    return s['account']
+
+@app.get('/api/sdo')
+async def sdo_status(request: Request):
+    a=sdo_account(request); aid=a['id']; job=sdo_jobs.get(aid,{})
+    return {'ready':aid in sdo_sessions,'busy':job.get('busy',False),'error':job.get('error',''), 'data':store.read_sdo(aid)}
+
+async def sdo_worker(a, interactive):
+    aid=a['id']; job=sdo_jobs[aid]
+    try:
+        result, state=await asyncio.to_thread(sdo.read_session,a['label'],None if interactive else sdo_sessions[aid])
+        # Do not publish a result if the account disconnected in the meantime.
+        if sdo_jobs.get(aid) is not job: return
+        previous=store.read_sdo(aid)
+        stamp=result['updated']
+        old_items={(c['id'],x['id']):x for c in (previous or {}).get('courses',[]) for x in c.get('items',[])}
+        for c in result['courses']:
+            for x in c.get('items',[]):
+                old=old_items.get((c['id'],x['id']))
+                if old is not None:
+                    if old.get('first_seen'): x['first_seen']=old['first_seen']
+                    if old.get('grade_seen'): x['grade_seen']=old['grade_seen']
+                    if x.get('status')=='graded' and (old.get('status')!='graded' or x.get('grade')!=old.get('grade')): x['grade_seen']=stamp
+                elif previous is not None: x['first_seen']=stamp
+        store.write_sdo(aid,result)
+        sdo_sessions[aid]=state
+        sdo_accounts[aid]=a
+    except sdo.SdoError as e:
+        if sdo_jobs.get(aid) is job:
+            job['error']=str(e)
+            if 'истекла' in str(e) or interactive: sdo_sessions.pop(aid,None)
+    except Exception:
+        if sdo_jobs.get(aid) is job: job['error']='Не удалось прочитать СДО. Проверь доступность портала и попробуй снова.'
+    finally:
+        job['busy']=False
+        job['finished']=time.monotonic()
+
+@app.post('/api/sdo/connect')
+async def sdo_connect(request: Request):
+    a=sdo_account(request); aid=a['id']
+    # Interactive browser login must be initiated on the host computer, not remotely.
+    if request.headers.get('host') not in ('127.0.0.1:8765','localhost:8765'):
+        raise HTTPException(403,'Первое подключение СДО выполни на компьютере, где запущен сервер.')
+    if sdo_jobs.get(aid,{}).get('busy'): return {'busy':True}
+    if any(j.get('busy') for j in sdo_jobs.values()): raise HTTPException(429,'СДО уже обновляется. Повтори позже.')
+    sdo_jobs[aid]={'busy':True,'error':''}
+    asyncio.create_task(sdo_worker(a,True))
+    return {'busy':True}
+
+@app.post('/api/sdo/refresh')
+async def sdo_refresh(request: Request):
+    a=sdo_account(request); aid=a['id']
+    if sdo_jobs.get(aid,{}).get('busy'): return {'busy':True}
+    if aid not in sdo_sessions: raise HTTPException(428,'Подключи СДО заново на компьютере.')
+    if any(j.get('busy') for j in sdo_jobs.values()): raise HTTPException(429,'СДО уже обновляется. Повтори позже.')
+    sdo_jobs[aid]={'busy':True,'error':''}
+    asyncio.create_task(sdo_worker(a,False))
+    return {'busy':True}
+
+@app.post('/api/sdo/disconnect')
+async def sdo_disconnect(request: Request):
+    a=sdo_account(request); aid=a['id']
+    if sdo_jobs.get(aid,{}).get('busy'): raise HTTPException(409,'Дождись завершения чтения СДО.')
+    sdo_jobs.pop(aid,None); sdo_sessions.pop(aid,None); sdo_accounts.pop(aid,None)
+    return {'ok':True}
+
+async def refresh_sdo_periodically():
+    while True:
+        await asyncio.sleep(30)
+        if any(j.get('busy') for j in sdo_jobs.values()): continue
+        for aid,a in list(sdo_accounts.items()):
+            if aid not in sdo_sessions: continue
+            if time.monotonic()-sdo_jobs.get(aid,{}).get('finished',0)<900: continue
+            sdo_jobs[aid]={'busy':True,'error':''}
+            asyncio.create_task(sdo_worker(a,False))
+            break
+
+@app.on_event('startup')
+async def start_sdo_loop():
+    global sdo_loop
+    sdo_loop=asyncio.create_task(refresh_sdo_periodically())
+
+@app.on_event('shutdown')
+async def stop_sdo_loop():
+    if sdo_loop: sdo_loop.cancel()
 
 if __name__ == '__main__':
     import uvicorn
